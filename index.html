@@ -1,0 +1,1189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>diamondart.dev - tulip bouquet at sunset</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #050505; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; background: #050505; }
+  #hint {
+    position: fixed; left: 0; right: 0; bottom: 14px; text-align: center; opacity: 0; transition: opacity 1.2s;
+    color: #777; font: 12px Consolas, "JetBrains Mono", "Courier New", monospace; letter-spacing: .04em; pointer-events: none;
+  }
+  #status {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: #8a8a8a; font: 15px Consolas, "JetBrains Mono", "Courier New", monospace;
+    letter-spacing: .04em; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="status">tulip()</div>
+<div id="hint">tap or press any key for sound &middot; space pause &middot; r restart &middot; m mute</div>
+<script>
+'use strict';
+// Port of buket.py (pygame + numpy) to plain JS + canvas.
+// Keys: Space = pause, R = restart. URL option: ?scale=1.333 (render scale, default 1).
+
+const WIDTH = 1080, HEIGHT = 1920, FPS = 30;
+const VIDEO_SCALE = Math.min(2, Math.max(0.4, parseFloat(new URLSearchParams(location.search).get('scale')) || 1));
+const INTRO_SECONDS = 4.0, LOOP_SECONDS = 11.0;
+const BACKGROUND = [5, 5, 5];
+const SEED = 7;
+
+const PAPER_TIMES = [0.00, 0.42], TULIP_TIMES = [0.14, 0.88], SPRAY_TIMES = [0.26, 0.92];
+const RIBBON_TIMES = [0.62, 0.97], BLOOM_TIMES = [0.52, 1.00];
+const ENTRY_DISTANCE = 8.5, ENTRY_FLIGHT = 0.52, ENTRY_DIP = 0.09;
+
+const TULIPS = [[0.05, -1.05], [-1.00, -0.85], [0.98, -0.72], [-1.60, -0.15], [1.55, -0.15], [-0.52, -0.20],
+                [0.55, -0.15], [-1.12, 0.62], [1.08, 0.66], [0.08, 0.62], [-0.45, 1.25], [0.62, 1.30]];
+const TULIP_HEIGHT = 1.24, TULIP_WIDTH = 1.16, DEW_PER_PETAL = 3;
+const LEAF_COUNT = 20, SPRAY_COUNT = 40, BLOSSOMS_PER_SPRAY = 11;
+
+const TURN_ANGLE = 23.0, SWAY = 0.05, BREATH = 0.22, CAMERA_TILT = 20.0, CAMERA_DISTANCE = 17.0;
+const VIEW_WIDTH = 5.7, CENTER_HEIGHT = -0.55;
+
+const SUN_SHADOW = 0.30, SUN_DRIFT = 0.9, DUST_COUNT = 70, DUST_SIZE = 24, RAY_LIGHT = 0.30, GROW_GLOW = 0.95;
+
+const PETAL_COUNT = 190, FALLING_PETALS = 30, PETAL_SIZE = [0.17, 0.30];
+const VORTEX_TURNS = 1.6, VORTEX_ARMS = 3, VORTEX_FLIGHT = 0.52;
+
+const CHAR_SIZE = 9, LINE_HEIGHT = 0.95, CELL_FILL = 0.56, BRIGHTNESS = 1.55;
+const OUTLINE = 0.52, OCCLUSION = 0.62, TRANSLUCENCY = 0.42;
+
+const PETAL_PINK = [246, 112, 146], PETAL_DEEP = [206, 30, 86], PETAL_PALE = [255, 230, 226];
+const PETAL_BASE = [244, 226, 170];
+const STEM_COLOR = [112, 150, 70];
+const LEAF_LIGHT = [116, 160, 66], LEAF_DARK = [22, 56, 26];
+const TWIG_COLOR = [116, 136, 60];
+const BLOSSOM_COLORS = [[255, 246, 224], [255, 246, 224], [236, 150, 168], [188, 196, 134]];
+const PAPER_LIGHT = [250, 228, 196], PAPER_DARK = [150, 108, 76];
+const RIBBON_LIGHT = [255, 176, 180], RIBBON_DARK = [176, 78, 92];
+const SUN_COLOR = [255, 232, 198], SHADE_COLOR = [228, 184, 170];
+const DUST_COLOR = [255, 206, 130];
+const RAY_COLOR = [255, 176, 104], GLOW_COLOR = [255, 214, 140];
+const ANTHER_COLOR = [92, 62, 40], PISTIL_COLOR = [222, 218, 132];
+
+const USERNAME = 'diamondart.dev';
+const HUD_SIZE = 25, HUD_MARGIN = 56, HUD_COLOR = [190, 190, 190], HUD_DIM = [130, 130, 130];
+const FONT = 'Consolas, "JetBrains Mono", "Courier New", "DejaVu Sans Mono", Menlo, monospace';
+
+const EMPTY_M = 0, TULIP_M = 1, STEM_M = 2, LEAF_M = 3, BLOSSOM_M = 4, PAPER_M = 5, RIBBON_M = 6, PETAL_M = 7;
+const TOKENS = [
+  [' ', ' ', ' '],
+  ['(;)', 'tulip()', 'tulip{}bloom()'],
+  ['|;', 'stem|', 'stem()'],
+  [';,', 'leaf;', 'leaf()'],
+  ['*', '*o', '@*'],
+  [':;', 'wrap=', 'paper[]='],
+  ['=-', 'bow()', 'ribbon[]'],
+  ['~', 'petal', 'petal'],
+];
+const SPANS = [];
+SPANS[PAPER_M] = PAPER_TIMES; SPANS[RIBBON_M] = RIBBON_TIMES; SPANS[TULIP_M] = TULIP_TIMES;
+SPANS[LEAF_M] = TULIP_TIMES; SPANS[BLOSSOM_M] = SPRAY_TIMES;
+
+const TAU = Math.PI * 2;
+const VISIBILITY_VIEWS = 20, INTRO_VIEWS = 30;
+const KNOT = [0.0, -2.30, 0.0];
+const KEY_LIGHT = (() => { const v = [-0.62, 0.55, 0.56], l = Math.hypot(...v); return v.map(x => x / l); })();
+const SHINE = [0, 0.10, 0.08, 0.12, 0.05, 0.08, 0.40, 0.10];
+const AMBIENT = [0, 0.50, 0.42, 0.36, 0.66, 0.42, 0.50, 0.60];
+
+// ---------------------------------------------------------------- helpers
+function clamp(x, lo, hi) { return x < lo ? lo : x > hi ? hi : x; }
+function smoothstep(lo, hi, x) { let t = (x - lo) / (hi - lo); t = t < 0 ? 0 : t > 1 ? 1 : t; return t * t * (3 - 2 * t); }
+function mod(x, m) { return ((x % m) + m) % m; }
+function sub3(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
+function add3(a, b) { return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]; }
+function mul3(a, s) { return [a[0] * s, a[1] * s, a[2] * s]; }
+function cross3(a, b) { return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]; }
+function norm3(a) { const l = Math.max(Math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]), 1e-9); return [a[0] / l, a[1] / l, a[2] / l]; }
+function mixSelf(c, b, t) { c[0] += (b[0] - c[0]) * t; c[1] += (b[1] - c[1]) * t; c[2] += (b[2] - c[2]) * t; }
+function domeHeight(x, z) { return 1.55 - 0.24 * x * x - 0.62 * z; }
+
+function makeRng(seed) {
+  let a = seed >>> 0;
+  const next = () => {
+    a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const rng = {
+    random: next,
+    uniform: (lo, hi) => lo + (hi - lo) * next(),
+    int: (lo, hi) => lo + Math.floor(next() * (hi - lo)),
+    normal: (m = 0, sd = 1) => { let u = 0; while (u === 0) u = next(); return m + sd * Math.sqrt(-2 * Math.log(u)) * Math.cos(TAU * next()); },
+  };
+  rng.permutation = (n) => { const p = Array.from({ length: n }, (_, i) => i); for (let i = n - 1; i > 0; i--) { const j = Math.floor(next() * (i + 1)); [p[i], p[j]] = [p[j], p[i]]; } return p; };
+  return rng;
+}
+
+function flowerFrame(axis, spin) {
+  const ref = Math.abs(axis[1]) > 0.9 ? [0, 0, 1] : [0, 1, 0];
+  const side = norm3(cross3(ref, axis)), other = cross3(side, axis);
+  const c = Math.cos(spin), s = Math.sin(spin);
+  return [add3(mul3(side, c), mul3(other, s)), axis, sub3(mul3(other, c), mul3(side, s))];
+}
+function applyFrame(f, x, y, z, out, o) {
+  out[o] = x * f[0][0] + y * f[1][0] + z * f[2][0];
+  out[o + 1] = x * f[0][1] + y * f[1][1] + z * f[2][1];
+  out[o + 2] = x * f[0][2] + y * f[1][2] + z * f[2][2];
+}
+
+function bezier(p, n) {
+  const out = new Float64Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    const t = n > 1 ? i / (n - 1) : 0, u = 1 - t;
+    const a = u * u * u, b = 3 * t * u * u, c = 3 * t * t * u, d = t * t * t;
+    for (let k = 0; k < 3; k++) out[i * 3 + k] = a * p[0][k] + b * p[1][k] + c * p[2][k] + d * p[3][k];
+  }
+  return out;
+}
+function resample(path, n) {
+  const m = path.length / 3, out = new Float64Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    const f = n > 1 ? (i / (n - 1)) * (m - 1) : 0;
+    const i0 = Math.min(Math.floor(f), m - 2), fr = f - i0;
+    for (let k = 0; k < 3; k++) out[i * 3 + k] = path[i0 * 3 + k] + (path[(i0 + 1) * 3 + k] - path[i0 * 3 + k]) * fr;
+  }
+  return out;
+}
+function pathLength(path) {
+  let s = 0;
+  for (let i = 1; i < path.length / 3; i++) {
+    const dx = path[i * 3] - path[i * 3 - 3], dy = path[i * 3 + 1] - path[i * 3 - 2], dz = path[i * 3 + 2] - path[i * 3 - 1];
+    s += Math.sqrt(dx * dx + dy * dy + dz * dz);
+  }
+  return s;
+}
+function gradient3(c) {
+  const n = c.length / 3, out = new Float64Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    const a = i > 0 ? i - 1 : i, b = i < n - 1 ? i + 1 : i, d = b - a;
+    for (let k = 0; k < 3; k++) out[i * 3 + k] = (c[b * 3 + k] - c[a * 3 + k]) / d;
+  }
+  return out;
+}
+// normals of a (ns x na) grid of 3D points (like numpy gradient + cross)
+function sheetNormals(g, ns, na) {
+  const out = new Float64Array(ns * na * 3);
+  for (let i = 0; i < ns; i++) {
+    const i0 = i > 0 ? i - 1 : i, i1 = i < ns - 1 ? i + 1 : i, di = i1 - i0;
+    for (let j = 0; j < na; j++) {
+      const j0 = j > 0 ? j - 1 : j, j1 = j < na - 1 ? j + 1 : j, dj = j1 - j0;
+      const p1 = (i1 * na + j) * 3, p0 = (i0 * na + j) * 3, q1 = (i * na + j1) * 3, q0 = (i * na + j0) * 3;
+      const ax = (g[p1] - g[p0]) / di, ay = (g[p1 + 1] - g[p0 + 1]) / di, az = (g[p1 + 2] - g[p0 + 2]) / di;
+      const bx = (g[q1] - g[q0]) / dj, by = (g[q1 + 1] - g[q0 + 1]) / dj, bz = (g[q1 + 2] - g[q0 + 2]) / dj;
+      let x = ay * bz - az * by, y = az * bx - ax * bz, z = ax * by - ay * bx;
+      const l = Math.max(Math.sqrt(x * x + y * y + z * z), 1e-9);
+      const o = (i * na + j) * 3;
+      out[o] = x / l; out[o + 1] = y / l; out[o + 2] = z / l;
+    }
+  }
+  return out;
+}
+function tube(path, radius, spacing) {
+  const n = Math.max(3, Math.floor(pathLength(path) / spacing));
+  const c = resample(path, n);
+  const prof = Array.isArray(radius) ? radius : [radius], L = prof.length;
+  const r = new Float64Array(n);
+  let rmax = 0;
+  for (let i = 0; i < n; i++) {
+    if (L === 1) r[i] = prof[0];
+    else {
+      const f = (i / (n - 1)) * (L - 1), i0 = Math.min(Math.floor(f), L - 2);
+      r[i] = prof[i0] + (prof[i0 + 1] - prof[i0]) * (f - i0);
+    }
+    rmax = Math.max(rmax, r[i]);
+  }
+  const m = Math.max(6, Math.floor(TAU * rmax / spacing));
+  const tan = gradient3(c);
+  const pos = new Float64Array(n * m * 3), nrm = new Float64Array(n * m * 3);
+  for (let i = 0; i < n; i++) {
+    const t = norm3([tan[i * 3], tan[i * 3 + 1], tan[i * 3 + 2]]);
+    const side = norm3(cross3(t, [0.31, 0.22, 0.92])), up = cross3(side, t);
+    for (let j = 0; j < m; j++) {
+      const a = TAU * j / m, ca = Math.cos(a), sa = Math.sin(a), o = (i * m + j) * 3;
+      for (let k = 0; k < 3; k++) {
+        const nk = side[k] * ca + up[k] * sa;
+        nrm[o + k] = nk;
+        pos[o + k] = c[i * 3 + k] + nk * r[i];
+      }
+    }
+  }
+  return { pos, nrm, n: n * m, rows: n, m };
+}
+function lagrange(xs, ys, x) {
+  let s = 0;
+  for (let i = 0; i < xs.length; i++) {
+    let p = ys[i];
+    for (let j = 0; j < xs.length; j++) if (j !== i) p *= (x - xs[j]) / (xs[i] - xs[j]);
+    s += p;
+  }
+  return s;
+}
+
+// ---------------------------------------------------------------- growable point store
+class Store {
+  constructor() {
+    this.n = 0; this.cap = 1 << 16;
+    const c = this.cap;
+    this.offset = new Float32Array(c * 3); this.local = new Float32Array(c * 3); this.opening = new Float32Array(c * 3);
+    this.nrm = new Float32Array(c * 3); this.nrmOpen = new Float32Array(c * 3); this.color = new Float32Array(c * 3);
+    this.material = new Uint8Array(c); this.item = new Int32Array(c); this.arrive = new Float32Array(c);
+  }
+  reserve(extra) {
+    if (this.n + extra <= this.cap) return;
+    let cap = this.cap;
+    while (cap < this.n + extra) cap *= 2;
+    const g = (old, size, T) => { const a = new T(cap * size); a.set(old.subarray(0, this.n * size)); return a; };
+    for (const key of ['offset', 'local', 'opening', 'nrm', 'nrmOpen', 'color']) this[key] = g(this[key], 3, Float32Array);
+    this.material = g(this.material, 1, Uint8Array); this.item = g(this.item, 1, Int32Array); this.arrive = g(this.arrive, 1, Float32Array);
+    this.cap = cap;
+  }
+}
+const stride = (a) => (a && a.length === 3 ? 0 : 3);
+
+// ---------------------------------------------------------------- bouquet geometry
+class Bouquet {
+  constructor(spacing) {
+    this.spacing = spacing;
+    this.rng = makeRng(SEED);
+    this.grain = makeRng(SEED + 2);
+    this.S = new Store();
+    this.kinds = []; this.delays = []; this.headings = [];
+    this._paper();
+    this._ribbon();
+    TULIPS.forEach(([x, z], k) => this._tulip(k, [x, domeHeight(x, z), z]));
+    for (let k = 0; k < LEAF_COUNT; k++) this._leaf(k);
+    for (let k = 0; k < SPRAY_COUNT; k++) this._spray(k);
+    this._finish();
+  }
+
+  _finish() {
+    const S = this.S, n = S.n;
+    this.count = n;
+    this.offset = S.offset; this.local = S.local; this.opening = S.opening; this.nrm = S.nrm; this.nrmOpen = S.nrmOpen;
+    this.color = S.color; this.material = S.material; this.item = S.item; this.arrive = S.arrive;
+    const N = this.kinds.length;
+    this.nItems = N;
+    this.kindI = Int8Array.from(this.kinds);
+    this.delay = Float64Array.from(this.delays);
+    this.heading = Float64Array.from(this.headings.flat());
+    this.phaseI = new Float64Array(N).map(() => this.rng.uniform(0, TAU));
+    this.bend = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const m = this.material[i];
+      if (m === TULIP_M || m === STEM_M || m === LEAF_M || m === BLOSSOM_M) {
+        const v = clamp(this.offset[i * 3 + 1] / 4.0, 0, 1.3); this.bend[i] = v * v;
+      }
+    }
+    this.growI = new Float32Array(N); this.bloomI = new Float32Array(N);
+    this.swayI = new Float32Array(N * 3); this.entryI = new Float32Array(N * 3);
+  }
+
+  _item(kind, delay = 0, end = [0, 1, 0]) {
+    this.headings.push(norm3(end)); this.kinds.push(kind); this.delays.push(delay);
+  }
+
+  add(o) {
+    const S = this.S, n = o.n, keep = o.keep;
+    let m = n;
+    if (keep) { m = 0; for (let i = 0; i < n; i++) if (keep[i]) m++; }
+    S.reserve(m);
+    const item = this.kinds.length - 1;
+    const so = stride(o.offset), sl = stride(o.local), sn = stride(o.nrm), sc = stride(o.color), sop = stride(o.opened), sno = stride(o.nrmOpen);
+    for (let i = 0; i < n; i++) {
+      if (keep && !keep[i]) continue;
+      const w = S.n++, w3 = w * 3;
+      for (let k = 0; k < 3; k++) {
+        if (o.offset) S.offset[w3 + k] = o.offset[i * so + k];
+        const l = o.local ? o.local[i * sl + k] : 0;
+        S.local[w3 + k] = l;
+        if (o.opened) S.opening[w3 + k] = o.opened[i * sop + k] - l;
+        const nk = o.nrm[i * sn + k];
+        S.nrm[w3 + k] = nk;
+        S.nrmOpen[w3 + k] = o.nrmOpen ? o.nrmOpen[i * sno + k] : nk;
+        S.color[w3 + k] = o.color[i * sc + k];
+      }
+      S.material[w] = o.material; S.item[w] = item;
+      S.arrive[w] = o.arrive === undefined ? 0 : typeof o.arrive === 'number' ? o.arrive : o.arrive[i];
+    }
+  }
+
+  _paper() {
+    this._item(PAPER_M);
+    const sp = this.spacing;
+    [[5, 0.5], [7, 0.1]].forEach(([corners, turn], layer) => {
+      const na = Math.floor(TAU * 2.6 / sp), ns = Math.floor(5.8 / sp), n = na * ns;
+      const sinA = new Float64Array(na), cosA = new Float64Array(na), side = new Float64Array(na), wedge = new Float64Array(na);
+      const limit = new Float64Array(na), fold = new Float64Array(na);
+      for (let j = 0; j < na; j++) {
+        const a = -Math.PI + TAU * j / na;
+        sinA[j] = Math.sin(a); cosA[j] = Math.cos(a);
+        side[j] = Math.abs(a) / Math.PI;
+        wedge[j] = Math.abs(mod(a / TAU * corners + turn, 1.0) * 2 - 1);
+        limit[j] = 0.35 + 0.50 * smoothstep(0.0, 0.55, side[j]) + 0.10 * smoothstep(0.5, 1.0, side[j]);
+        fold[j] = Math.sin(a * 9 + 1.4 * layer) + 0.5 * Math.sin(a * 16 + 2.0);
+      }
+      const grid = new Float64Array(n * 3), color = new Float32Array(n * 3), arrive = new Float32Array(n), keep = new Uint8Array(n);
+      const c = [0, 0, 0];
+      for (let i = 0; i < ns; i++) {
+        const s = i / (ns - 1);
+        for (let j = 0; j < na; j++) {
+          const idx = i * na + j;
+          const q = s * (limit[j] + 0.12 * wedge[j] * smoothstep(0.05, 0.3, side[j]) - 0.05 * layer);
+          const lip = smoothstep(0.80, 1.0, s) * (1.0 - smoothstep(0.35, 0.75, side[j]));
+          let r = 0.30 + 2.35 * Math.pow(Math.max(q, 0), 0.80) + 0.10 * layer * smoothstep(0.1, 0.5, q) + 0.14 * lip;
+          r += 0.055 * fold[j] * smoothstep(0.0, 0.2, q) * (1 - 0.6 * q);
+          grid[idx * 3] = r * sinA[j]; grid[idx * 3 + 1] = 5.0 * q - 0.16 * lip * lip; grid[idx * 3 + 2] = r * cosA[j];
+          const tone = 0.66 + 0.16 * fold[j] * (1 - 0.6 * q) + 0.10 * s - 0.35 * Math.exp(-Math.pow(q / 0.07, 2));
+          const tt = clamp(tone, 0, 1);
+          for (let k = 0; k < 3; k++) c[k] = PAPER_DARK[k] + (PAPER_LIGHT[k] - PAPER_DARK[k]) * tt;
+          mixSelf(c, [255, 244, 216], 0.8 * smoothstep(0.975, 0.99, s));
+          color[idx * 3] = c[0]; color[idx * 3 + 1] = c[1]; color[idx * 3 + 2] = c[2];
+          arrive[idx] = 0.15 + 0.85 * q;
+          keep[idx] = (layer === 1 && side[j] > 0.62 && s < 0.80) ? 0 : 1;
+        }
+      }
+      this.add({ n, offset: grid, nrm: sheetNormals(grid, ns, na), color, material: PAPER_M, arrive, keep });
+    });
+    {
+      const na = Math.floor(TAU * 1.4 / sp), ns = Math.floor(2.5 / sp), n = na * ns;
+      const grid = new Float64Array(n * 3), color = new Float32Array(n * 3), arrive = new Float32Array(n), keep = new Uint8Array(n);
+      for (let i = 0; i < ns; i++) {
+        const s = i / (ns - 1);
+        for (let j = 0; j < na; j++) {
+          const a = TAU * j / na, idx = i * na + j;
+          const fold = Math.sin(a * 7) + 0.5 * Math.sin(a * 12 + 1.0);
+          const r = (0.30 + 0.72 * Math.sin(Math.PI / 2 * Math.pow(s, 0.8))) * (1 + 0.10 * fold * (1 - 0.4 * s));
+          grid[idx * 3] = r * Math.sin(a); grid[idx * 3 + 1] = -1.75 * s + 0.05 * fold * s; grid[idx * 3 + 2] = r * Math.cos(a);
+          const tt = clamp(0.55 + 0.26 * fold + 0.15 * s, 0, 1);
+          for (let k = 0; k < 3; k++) color[idx * 3 + k] = PAPER_DARK[k] + (PAPER_LIGHT[k] - PAPER_DARK[k]) * tt;
+          arrive[idx] = 0.45 * s;
+          keep[idx] = Math.cos(a) > -0.55 ? 1 : 0;
+        }
+      }
+      this.add({ n, offset: grid, nrm: sheetNormals(grid, ns, na), color, material: PAPER_M, arrive, keep });
+    }
+  }
+
+  _ribbon() {
+    this._item(RIBBON_M);
+    const sp = this.spacing;
+    {
+      const na = Math.floor(TAU * 0.5 / sp), nh = Math.max(6, Math.floor(0.30 / sp)), n = na * nh;
+      const band = new Float64Array(n * 3), color = new Float32Array(n * 3), arrive = new Float32Array(n);
+      for (let i = 0; i < nh; i++) {
+        const h = -1 + 2 * i / (nh - 1);
+        for (let j = 0; j < na; j++) {
+          const a = TAU * j / na, idx = i * na + j;
+          band[idx * 3] = 0.40 * Math.sin(a); band[idx * 3 + 1] = 0.13 * h; band[idx * 3 + 2] = 0.40 * Math.cos(a);
+          const tone = 0.6 + 0.3 * Math.cos(h * 7);
+          for (let k = 0; k < 3; k++) color[idx * 3 + k] = RIBBON_DARK[k] + (RIBBON_LIGHT[k] - RIBBON_DARK[k]) * tone;
+          arrive[idx] = 0.30 * Math.abs(mod(a - Math.PI, TAU) / Math.PI - 1.0);
+        }
+      }
+      this.add({ n, local: band, nrm: sheetNormals(band, nh, na), color, material: RIBBON_M, arrive });
+    }
+    const front = [0.0, 0.02, 0.46];
+    for (const sign of [-1, 1]) {
+      const loop = bezier([[0, 0, 0], [sign * 1.25, 0.95, 0.20], [sign * 1.75, -0.70, 0.34], [0, 0, 0.10]], 80);
+      const tail = bezier([[0, 0, 0.05], [sign * 0.35, -0.50, 0.42], [sign * 0.50, -1.15, 0.75], [sign * 1.05, -2.05, 0.80]], 60);
+      for (const [path, width] of [[loop, 0.14], [tail, 0.15]]) {
+        const n = Math.floor(pathLength(path) / sp * 1.2);
+        const center = resample(path, n), grad = gradient3(center);
+        const nv = Math.max(7, Math.floor(2 * width / sp * 1.2));
+        const grid = new Float64Array(n * nv * 3), color = new Float32Array(n * nv * 3), arrive = new Float32Array(n * nv);
+        for (let i = 0; i < n; i++) {
+          const t = i / (n - 1);
+          const flat = norm3(cross3([grad[i * 3], grad[i * 3 + 1], grad[i * 3 + 2]], [0, 0, 1]));
+          const across = norm3([0.8 * flat[0], 0.8 * flat[1], 0.8 * flat[2] + 0.5]);
+          const w = width * (0.35 + 0.65 * smoothstep(0, 0.2, t));
+          for (let j = 0; j < nv; j++) {
+            const v = -1 + 2 * j / (nv - 1), idx = i * nv + j;
+            for (let k = 0; k < 3; k++) grid[idx * 3 + k] = front[k] + center[i * 3 + k] + across[k] * (w * v);
+            const tone = clamp(0.55 + 0.35 * Math.sin(9 * t + sign) + 0.25 * Math.pow(Math.abs(v), 4), 0, 1);
+            for (let k = 0; k < 3; k++) color[idx * 3 + k] = RIBBON_DARK[k] + (RIBBON_LIGHT[k] - RIBBON_DARK[k]) * tone;
+            arrive[idx] = 0.32 + 0.68 * t;
+          }
+        }
+        this.add({ n: n * nv, local: grid, nrm: sheetNormals(grid, n, nv), color, material: RIBBON_M, arrive });
+      }
+    }
+    const nb = 900, ball = new Float64Array(nb * 3), loc = new Float32Array(nb * 3);
+    for (let i = 0; i < nb; i++) {
+      const v = norm3([this.grain.normal(), this.grain.normal(), this.grain.normal()]);
+      ball[i * 3] = v[0]; ball[i * 3 + 1] = v[1]; ball[i * 3 + 2] = v[2];
+      loc[i * 3] = front[0] + v[0] * 0.15; loc[i * 3 + 1] = front[1] + 0.0 + v[1] * 0.14; loc[i * 3 + 2] = front[2] + 0.08 + v[2] * 0.10;
+    }
+    this.add({ n: nb, local: loc, nrm: ball, color: RIBBON_LIGHT, material: RIBBON_M, arrive: 0.28 });
+  }
+
+  _stem(end, radius, color, material) {
+    const e = sub3(end, KNOT);
+    const path = bezier([[0, 0, 0], [e[0] * 0.15, e[1] * 0.35, e[2] * 0.15], [e[0] * 0.75, e[1] * 0.68, e[2] * 0.75], e], 40);
+    const t = tube(path, radius, this.spacing);
+    this.add({ n: t.n, offset: t.pos, nrm: t.nrm, color, material });
+    return path;
+  }
+
+  _tulip(k, base) {
+    this._item(TULIP_M, k / (TULIPS.length - 1), sub3(base, KNOT));
+    const rng = this.rng, sp = this.spacing;
+    const size = rng.uniform(0.88, 1.10), deep = rng.uniform(0.0, 0.55), loose = rng.uniform(0.35, 1.0);
+    const path = this._stem(base, 0.055, STEM_COLOR, STEM_M);
+    const last = path.length - 3;
+    const dir = norm3([path[last] - path[last - 15], path[last + 1] - path[last - 14], path[last + 2] - path[last - 13]]);
+    const axis = norm3([dir[0] + rng.uniform(-0.2, 0.2), dir[1] + rng.uniform(-0.2, 0.2), dir[2] + rng.uniform(-0.2, 0.2) + 0.12]);
+    const frame = flowerFrame(axis, rng.uniform(0, TAU));
+    const tip = [path[last], path[last + 1], path[last + 2]];
+    const knots = [0.0, 0.14, 0.42, 0.75, 1.0];
+    const closed = [0.04, 0.25, 0.35, 0.27, 0.08];
+    const openT = [0.04, 0.29, 0.43, 0.41, 0.35];
+    const opened = closed.map((c, i) => c + loose * (openT[i] - c));
+    const ns = Math.floor(1.25 * TULIP_HEIGHT / sp), nu = Math.floor(1.15 / sp), n = ns * nu;
+    const S_ = new Float64Array(ns), U_ = new Float64Array(nu), outline = new Float64Array(ns);
+    const rC = new Float64Array(ns), rO = new Float64Array(ns);
+    for (let i = 0; i < ns; i++) {
+      const s = S_[i] = i / (ns - 1);
+      outline[i] = Math.pow(Math.max(Math.sin(Math.PI * (0.15 + 0.62 * s)), 0), 0.65) * Math.pow(Math.max(1 - Math.pow(s, 6), 0), 0.55);
+      rC[i] = lagrange(knots, closed, s) * TULIP_WIDTH; rO[i] = lagrange(knots, opened, s) * TULIP_WIDTH;
+    }
+    for (let j = 0; j < nu; j++) U_[j] = -1 + 2 * j / (nu - 1);
+    const rad62 = 62 * Math.PI / 180;
+
+    for (let petal = 0; petal < 6; petal++) {
+      const outer = petal % 2 === 0;
+      const turn = rng.uniform(-0.10, 0.10), tall = rng.uniform(0.93, 1.06), lean = rng.uniform(-0.03, 0.05), wave = rng.uniform(0, TAU);
+      const dews = [];
+      for (let d = 0; d < (outer ? DEW_PER_PETAL : 0); d++) dews.push([rng.uniform(0.25, 0.85), rng.uniform(-0.7, 0.7), rng.uniform(0.026, 0.040)]);
+      const g0 = new Float64Array(n * 3), g1 = new Float64Array(n * 3), color = new Float32Array(n * 3);
+      const c = [0, 0, 0];
+      for (let i = 0; i < ns; i++) {
+        const s = S_[i];
+        for (let j = 0; j < nu; j++) {
+          const u = U_[j], idx = i * nu + j;
+          const angle = TAU * petal / 6 + turn + rad62 * outline[i] * u;
+          const ca = Math.cos(angle), sa = Math.sin(angle);
+          for (let pass = 0; pass < 2; pass++) {
+            const flare = pass === 0 ? 0 : loose;
+            let r = (pass === 0 ? rC[i] : rO[i]);
+            r *= ((outer ? 1.07 : 0.90) + 0.060 * u - 0.07 * u * u);
+            r += lean * flare * s * s + 0.020 * Math.exp(-Math.pow(u / 0.10, 2)) * Math.sin(Math.PI * s);
+            r += 0.010 * Math.cos(u * 11) * Math.sin(Math.PI * s);
+            r += (0.012 * Math.sin(5 * u + wave) * Math.abs(u) + 0.05 * flare * (1 - u * u)) * Math.pow(s, 5);
+            const height = TULIP_HEIGHT * tall * s * (outer ? 1.0 : 1.04) - 0.035 * flare * Math.pow(s, 6);
+            applyFrame(frame, r * ca * size, height * size, r * sa * size, pass === 0 ? g0 : g1, idx * 3);
+          }
+          const border = 0.70 + 0.07 * Math.sin(17 * s + wave) + 0.05 * Math.sin(31 * s + 2 * wave * Math.sign(u)) - 0.30 * smoothstep(0.55, 1.0, s);
+          const flame = smoothstep(border + 0.20, border - 0.22, Math.abs(u));
+          const t1 = flame * (0.55 + 0.45 * smoothstep(1.0, 0.6, s));
+          for (let k = 0; k < 3; k++) c[k] = PETAL_PALE[k] + (PETAL_PINK[k] - PETAL_PALE[k]) * t1;
+          const heart = Math.exp(-Math.pow(u / (0.48 - 0.22 * s), 2)) * smoothstep(0.98, 0.40, s);
+          mixSelf(c, PETAL_DEEP, clamp(0.72 * heart + deep * 0.45 * flame, 0, 1));
+          const vein = Math.pow(0.5 + 0.5 * Math.cos(u * 14 * (1 - 0.2 * s) + 0.5 * Math.sin(5 * s + wave)), 3);
+          mixSelf(c, PETAL_DEEP, 0.30 * vein * flame);
+          mixSelf(c, PETAL_PALE, 0.35 * Math.exp(-Math.pow(u / 0.07, 2)) * smoothstep(0.95, 0.5, s) * smoothstep(0.1, 0.3, s));
+          mixSelf(c, PETAL_BASE, 0.85 * smoothstep(0.22, 0.02, s));
+          if (!outer) {
+            const f = 0.92 - 0.34 * smoothstep(0.35, 0.95, Math.abs(u)) * smoothstep(0.98, 0.70, s);
+            c[0] *= f; c[1] *= f; c[2] *= f;
+          }
+          for (const [sc, uc, drop] of dews) {
+            const ds = (s - sc) * TULIP_HEIGHT, du = (u - uc) * 0.42;
+            const f = 1.0 - 0.30 * Math.exp(-(Math.pow(ds + 0.9 * drop, 2) + du * du) / (drop * drop));
+            c[0] *= f; c[1] *= f; c[2] *= f;
+            mixSelf(c, [255, 255, 255], 0.92 * Math.exp(-(ds * ds + du * du) / Math.pow(0.75 * drop, 2)));
+          }
+          color[idx * 3] = c[0]; color[idx * 3 + 1] = c[1]; color[idx * 3 + 2] = c[2];
+        }
+      }
+      this.add({ n, offset: tip, local: g0, opened: g1, nrm: sheetNormals(g0, ns, nu), nrmOpen: sheetNormals(g1, ns, nu), color, material: TULIP_M, arrive: 0 });
+    }
+    for (let j = 0; j < 7; j++) {
+      const f = j === 6 ? 0.0 : 0.13, tl = j === 6 ? 0.46 : 0.50;
+      const out = [Math.cos(TAU * j / 6) * f, 0, Math.sin(TAU * j / 6) * f];
+      const pts = [[out[0] * 0.4, out[1] * 0.4, out[2] * 0.4], [out[0], tl * 0.5, out[2]], [out[0] * 1.15, tl, out[2] * 1.15]];
+      const line = new Float64Array(9);
+      pts.forEach((p, i) => applyFrame(frame, p[0] * size, p[1] * size, p[2] * size, line, i * 3));
+      const t = tube(line, j === 6 ? [0.05, 0.05, 0.07] : [0.014, 0.018, 0.036], sp);
+      const color = new Float32Array(t.n * 3);
+      // tint depends on position along the tube (second half = anther)
+      const m = t.m, rowsN = t.rows;
+      for (let i = 0; i < rowsN; i++) {
+        const tint = (j === 6 || !(rowsN > 1 && i / (rowsN - 1) > 0.45)) ? PISTIL_COLOR : ANTHER_COLOR;
+        for (let q = 0; q < m; q++) { const o = (i * m + q) * 3; color[o] = tint[0]; color[o + 1] = tint[1]; color[o + 2] = tint[2]; }
+      }
+      this.add({ n: t.n, offset: tip, local: t.pos, nrm: t.nrm, color, material: STEM_M, arrive: 0 });
+    }
+  }
+
+  _leaf(k) {
+    const rng = this.rng, sp = this.spacing;
+    const az = TAU * k * 0.618, reach = rng.uniform(0.7, 1.75);
+    const x = reach * Math.sin(az), z = reach * Math.cos(az) * 0.8;
+    const end = sub3([x, domeHeight(x, z) - rng.uniform(0.0, 0.55), z], KNOT);
+    this._item(LEAF_M, k / LEAF_COUNT, end);
+    const path = resample(bezier([[0, 0, 0], [end[0] * 0.2, end[1] * 0.35, end[2] * 0.2], [end[0] * 0.6, end[1] * 0.75, end[2] * 0.6], end], 60), Math.floor(5.0 / sp));
+    const nt = path.length / 3, nv = Math.floor(0.55 / sp), n = nt * nv;
+    const out = norm3([x + 1e-6, 1e-6, z + 1e-6]);
+    const sideRaw = cross3([0, 1, 0], out), jitter = rng.uniform(-0.5, 0.5);
+    const side = norm3([sideRaw[0] + jitter * out[0], sideRaw[1] + jitter * out[1], sideRaw[2] + jitter * out[2]]);
+    const wscale = rng.uniform(0.17, 0.25);
+    const grid = new Float64Array(n * 3), color = new Float32Array(n * 3);
+    for (let i = 0; i < nt; i++) {
+      const t = i / (nt - 1);
+      const width = wscale * Math.pow(Math.max(Math.sin(Math.PI * Math.pow(clamp(t, 0, 1), 1.5)), 0), 0.8);
+      for (let j = 0; j < nv; j++) {
+        const v = -1 + 2 * j / (nv - 1), idx = i * nv + j;
+        for (let q = 0; q < 3; q++) grid[idx * 3 + q] = path[i * 3 + q] + side[q] * width * v + out[q] * 0.10 * v * v;
+        const tone = clamp(0.20 + 0.60 * t - 0.30 * Math.exp(-Math.pow(v / 0.16, 2)) + 0.12 * Math.cos(v * 16), 0, 1);
+        for (let q = 0; q < 3; q++) color[idx * 3 + q] = LEAF_DARK[q] + (LEAF_LIGHT[q] - LEAF_DARK[q]) * tone;
+      }
+    }
+    this.add({ n, offset: grid, nrm: sheetNormals(grid, nt, nv), color, material: LEAF_M, arrive: 0 });
+  }
+
+  _spray(k) {
+    const rng = this.rng, sp = this.spacing;
+    const az = TAU * k * 0.618, reach = 1.85 * Math.sqrt((k + 0.5) / SPRAY_COUNT);
+    let x = reach * Math.sin(az), z = reach * Math.cos(az) * (Math.cos(az) > 0 ? 0.55 : 0.85);
+    x *= z > 0 ? 0.82 : 1.0;
+    const lift = z < -0.3 ? 0.75 + 0.35 * rng.random() : 0.30 * rng.random() + 0.42;
+    const end = [x, domeHeight(x, z) + lift, z];
+    this._item(BLOSSOM_M, k / SPRAY_COUNT, sub3(end, KNOT));
+    const path = this._stem(end, 0.014, TWIG_COLOR, STEM_M);
+    const bc = BLOSSOM_COLORS[rng.int(0, BLOSSOM_COLORS.length)];
+    const nb = Math.max(30, Math.floor(0.10 / (sp * sp)));
+    const ball = new Float64Array(nb * 3);
+    for (let i = 0; i < nb; i++) { const v = norm3([this.grain.normal(), this.grain.normal(), this.grain.normal()]); ball[i * 3] = v[0]; ball[i * 3 + 1] = v[1]; ball[i * 3 + 2] = v[2]; }
+    const np = path.length / 3;
+    for (let j = 0; j < BLOSSOMS_PER_SPRAY; j++) {
+      const ri = Math.floor(np * rng.uniform(0.80, 0.99));
+      const root = [path[ri * 3], path[ri * 3 + 1], path[ri * 3 + 2]];
+      const dir = norm3([rng.normal(), rng.normal() + 0.9, rng.normal()]);
+      const len = rng.uniform(0.16, 0.44);
+      const e = [root[0] + dir[0] * len, root[1] + dir[1] * len, root[2] + dir[2] * len];
+      const nt = Math.max(4, Math.floor(0.5 / sp));
+      const twig = new Float64Array(nt * 3);
+      for (let i = 0; i < nt; i++) { const f = i / (nt - 1); for (let q = 0; q < 3; q++) twig[i * 3 + q] = root[q] + (e[q] - root[q]) * f; }
+      this.add({ n: nt, offset: twig, nrm: [0, 0.5, 0.8], color: TWIG_COLOR.map(v => v * 0.9), material: STEM_M, arrive: 0 });
+      const sc = rng.uniform(0.032, 0.054), cm = rng.uniform(0.85, 1.05);
+      const loc = new Float32Array(nb * 3);
+      for (let i = 0; i < nb * 3; i++) loc[i] = ball[i] * sc;
+      this.add({ n: nb, offset: e, local: loc, nrm: ball, color: bc.map(v => v * cm), material: BLOSSOM_M, arrive: 0 });
+    }
+  }
+
+  // per-item animation state
+  state(t, phase) {
+    const N = this.nItems;
+    for (let i = 0; i < N; i++) {
+      const kind = this.kindI[i], span = SPANS[kind];
+      const plant = kind === TULIP_M || kind === LEAF_M || kind === BLOSSOM_M;
+      const length = (plant ? ENTRY_FLIGHT : 1.0) * (span[1] - span[0]);
+      const begin = span[0] + this.delay[i] * (span[1] - span[0] - length);
+      let grow = clamp((t - begin) / length, 0, 1);
+      const glide = plant ? Math.pow(1.0 - grow, 2.4) : 0;
+      const dip = plant ? ENTRY_DIP * Math.pow(Math.sin(Math.PI * clamp((grow - 0.62) / 0.38, 0, 1)), 2) : 0;
+      const d = ENTRY_DISTANCE * glide - dip;
+      this.entryI[i * 3] = this.heading[i * 3] * d + 0.16 * glide * Math.sin(5.0 * grow + this.phaseI[i]);
+      this.entryI[i * 3 + 1] = this.heading[i * 3 + 1] * d;
+      this.entryI[i * 3 + 2] = this.heading[i * 3 + 2] * d;
+      grow = plant ? (grow > 0 ? 1 : 0) : (kind === PAPER_M ? smoothstep(0, 1, grow) : grow);
+      this.growI[i] = grow;
+      const late = BLOOM_TIMES[0] + 0.35 * this.delay[i] * (BLOOM_TIMES[1] - BLOOM_TIMES[0]);
+      let bloom = smoothstep(0, 1, (t - late) / (0.65 * (BLOOM_TIMES[1] - BLOOM_TIMES[0])));
+      bloom *= 1.0 - BREATH * (0.5 - 0.5 * Math.cos(phase + this.phaseI[i] * 0.3));
+      this.bloomI[i] = bloom;
+      const f = 1.0 - glide;
+      this.swayI[i * 3] = SWAY * Math.sin(2 * phase + this.phaseI[i]) * f;
+      this.swayI[i * 3 + 1] = 0;
+      this.swayI[i * 3 + 2] = SWAY * Math.cos(phase + this.phaseI[i]) * f;
+    }
+  }
+
+  // writes the posed (world, unrotated) positions of the chosen points into `out`; returns mean tulip bloom
+  positions(t, phase, chosen, out) {
+    this.state(t, phase);
+    const { growI, bloomI, swayI, entryI, item, arrive, material, offset, local, opening, bend } = this;
+    const early = t < 1;
+    const kx = KNOT[0], ky = KNOT[1], kz = KNOT[2];
+    const smoothT = smoothstep(1.0, 0.85, t);
+    let m = 0;
+    for (let c = 0; c < chosen.length; c++) {
+      const id = chosen[c], it = item[id], part = growI[it];
+      if (early && (!(part > 0) || arrive[id] > 1.25 * part)) continue;
+      const mat = material[id], paper = mat === PAPER_M;
+      const o3 = id * 3;
+      let rx = 1, rz = 1;
+      if (early && paper) { rx = rz = 0.30 + 0.70 * part; }
+      const op = bloomI[it], b = bend[id];
+      let x = kx + offset[o3] * rx + local[o3] + opening[o3] * op + swayI[it * 3] * b;
+      let y = ky + offset[o3 + 1] + local[o3 + 1] + opening[o3 + 1] * op + swayI[it * 3 + 1] * b;
+      let z = kz + offset[o3 + 2] * rz + local[o3 + 2] + opening[o3 + 2] * op + swayI[it * 3 + 2] * b;
+      let fresh = 0;
+      if (early) {
+        x += entryI[it * 3]; y += entryI[it * 3 + 1]; z += entryI[it * 3 + 2];
+        if (paper) fresh = GROW_GLOW * Math.exp(-(1.25 * part - arrive[id]) / 0.07) * smoothstep(1.0, 0.8, part);
+        else if (mat === TULIP_M) fresh = GROW_GLOW * 0.75 * op * (1 - op) * smoothT;
+      }
+      out.ids[m] = id; out.opened[m] = op; out.fresh[m] = fresh;
+      out.pos[m * 3] = x; out.pos[m * 3 + 1] = y; out.pos[m * 3 + 2] = z;
+      m++;
+    }
+    out.count = m;
+    let sum = 0, cnt = 0;
+    for (let i = 0; i < this.nItems; i++) if (this.kindI[i] === TULIP_M) { sum += bloomI[i]; cnt++; }
+    return cnt ? sum / cnt : 0;
+  }
+}
+
+// ---------------------------------------------------------------- loose petals
+class Petals {
+  constructor() {
+    const rng = makeRng(SEED + 3), n = PETAL_COUNT, R = 13, C = 10;
+    this.R = R; this.C = C; this.P = R * C;
+    const grid = new Float64Array(R * C * 3), tone = new Float32Array(R * C * 3);
+    for (let i = 0; i < R; i++) {
+      const s = i / (R - 1);
+      const width = 0.40 * Math.pow(Math.sin(Math.PI * (0.10 + 0.82 * s)), 0.7);
+      for (let j = 0; j < C; j++) {
+        const u = -1 + 2 * j / (C - 1), idx = i * C + j;
+        grid[idx * 3] = width * u; grid[idx * 3 + 1] = 0.16 * u * u + 0.22 * (s - 0.5) ** 2; grid[idx * 3 + 2] = s - 0.5;
+        const c = [0, 0, 0];
+        const t1 = smoothstep(0.0, 0.35, s);
+        for (let k = 0; k < 3; k++) c[k] = PETAL_BASE[k] + (PETAL_PINK[k] - PETAL_BASE[k]) * t1;
+        mixSelf(c, PETAL_PALE, 0.7 * u * u);
+        tone[idx * 3] = c[0]; tone[idx * 3 + 1] = c[1]; tone[idx * 3 + 2] = c[2];
+      }
+    }
+    this.shape = Float32Array.from(grid);
+    this.normal = Float32Array.from(sheetNormals(grid, R, C));
+    this.color = new Float32Array(n * this.P * 3);
+    for (let i = 0; i < n; i++) { const f = rng.uniform(0.82, 1.05); for (let k = 0; k < this.P * 3; k++) this.color[i * this.P * 3 + k] = tone[k] * f; }
+    this.size = Float64Array.from({ length: n }, () => rng.uniform(PETAL_SIZE[0], PETAL_SIZE[1]));
+    this.axis = Array.from({ length: n }, () => norm3([rng.normal(), rng.normal(), rng.normal()]));
+    this.angle = Float64Array.from({ length: n }, () => rng.uniform(0, TAU));
+    this.drift = Float64Array.from({ length: n }, () => rng.uniform(0, TAU));
+    this.spin = Float64Array.from({ length: n }, () => rng.int(2, 5));
+    const perm = rng.permutation(n);
+    this.launch = Float64Array.from({ length: n }, (_, i) => (1.0 - VORTEX_FLIGHT) * perm[i] / (n - 1));
+    this.around = Float64Array.from({ length: n }, (_, i) => TAU * (i % VORTEX_ARMS) / VORTEX_ARMS + rng.normal(0, 0.16));
+    this.spread = Float64Array.from({ length: n }, () => rng.uniform(0.92, 1.14));
+    this.start = Float64Array.from({ length: n }, (_, i) => (i * 0.618) % 1.0);
+    this.home = Float64Array.from({ length: n }, (_, i) => (i % 2 === 0 ? 1 : -1) * Math.pow(rng.uniform(0.2, 1.0), 0.6) * VIEW_WIDTH * 0.52);
+    this.depth = Float64Array.from({ length: n }, (_, i) => (i % 4 === 0 ? 2.7 : -3.2));
+    this.out = { count: 0, ids: new Int32Array(n * this.P), pos: new Float32Array(n * this.P * 3), nrm: new Float32Array(n * this.P * 3) };
+  }
+
+  points(t, phase) {
+    const early = t < 1, count = early ? PETAL_COUNT : FALLING_PETALS, P = this.P, out = this.out;
+    const tilt = CAMERA_TILT * Math.PI / 180, ct = Math.cos(tilt), st = Math.sin(tilt);
+    let w = 0;
+    for (let i = 0; i < count; i++) {
+      const fall = mod(this.start[i] + phase / TAU, 1.0);
+      let px = this.home[i] + 0.40 * Math.sin(phase + this.drift[i]) + 0.14 * Math.sin(3 * phase + this.drift[i]);
+      let py = 5.7 - 11.6 * fall, pz = this.depth[i];
+      let size = this.size[i] * smoothstep(0.0, 0.03, fall) * smoothstep(1.0, 0.97, fall);
+      let angle = this.angle[i] + this.spin[i] * phase;
+      if (early) {
+        const p = clamp((t - this.launch[i]) / VORTEX_FLIGHT, 0.0, 1.0);
+        const orbit = this.around[i] + TAU * VORTEX_TURNS * Math.pow(p, 0.85);
+        const radius = this.spread[i] * (1.30 + 2.30 * Math.pow(p, 0.75));
+        const height = -5.4 + 11.6 * Math.pow(p, 1.15), toward = radius * Math.cos(orbit);
+        const sx = radius * Math.sin(orbit), sy = height * ct - toward * st, sz = height * st + toward * ct;
+        const settle = i < FALLING_PETALS ? smoothstep(0.50, 1.0, t) : 0;
+        px = sx + (px - sx) * settle; py = sy + (py - sy) * settle; pz = sz + (pz - sz) * settle;
+        size = size * settle + this.size[i] * smoothstep(0.0, 0.08, p) * smoothstep(1.0, 0.94, p) * (1 - settle);
+        if (i < FALLING_PETALS) size *= smoothstep(0.15, 0.9, Math.abs(2 * settle - 1));
+        angle += 5.0 * p;
+      }
+      size *= 1.0 - smoothstep(0.2, -0.5, px) * smoothstep(-4.0, -4.7, py);
+      if (!(size > 0.01)) continue;
+      const [ax, ay, az] = this.axis[i], c = Math.cos(angle), s = Math.sin(angle), k1 = 1 - c;
+      const r00 = c + ax * ax * k1, r01 = -az * s + ax * ay * k1, r02 = ay * s + ax * az * k1;
+      const r10 = az * s + ay * ax * k1, r11 = c + ay * ay * k1, r12 = -ax * s + ay * az * k1;
+      const r20 = -ay * s + az * ax * k1, r21 = ax * s + az * ay * k1, r22 = c + az * az * k1;
+      for (let k = 0; k < P; k++) {
+        const o = k * 3, d = w * 3;
+        const x = this.shape[o], y = this.shape[o + 1], z = this.shape[o + 2];
+        out.pos[d] = (r00 * x + r01 * y + r02 * z) * size + px;
+        out.pos[d + 1] = (r10 * x + r11 * y + r12 * z) * size + py;
+        out.pos[d + 2] = (r20 * x + r21 * y + r22 * z) * size + pz;
+        const nx = this.normal[o], ny = this.normal[o + 1], nz = this.normal[o + 2];
+        out.nrm[d] = r00 * nx + r01 * ny + r02 * nz;
+        out.nrm[d + 1] = r10 * nx + r11 * ny + r12 * nz;
+        out.nrm[d + 2] = r20 * nx + r21 * ny + r22 * nz;
+        out.ids[w] = i * P + k;
+        w++;
+      }
+    }
+    out.count = w;
+    return out;
+  }
+}
+
+// ---------------------------------------------------------------- scene (projection, z-buffer per cell, shading)
+function boxBlur(src, dst, rows, cols, radius, axis) {
+  const len = axis === 1 ? cols : rows, lines = axis === 1 ? rows : cols;
+  const step = axis === 1 ? 1 : cols, lineStep = axis === 1 ? cols : 1, span = 2 * radius + 1;
+  for (let l = 0; l < lines; l++) {
+    const base = l * lineStep;
+    let sum = 0;
+    for (let k = -radius; k <= radius; k++) sum += src[base + clamp(k, 0, len - 1) * step];
+    for (let i = 0; i < len; i++) {
+      dst[base + i * step] = sum / span;
+      sum += src[base + clamp(i + radius + 1, 0, len - 1) * step] - src[base + clamp(i - radius, 0, len - 1) * step];
+    }
+  }
+}
+
+class Scene {
+  constructor(width, height, cw, chh) {
+    this.cw = cw; this.chh = chh;
+    this.cols = Math.ceil(width / cw); this.rows = Math.ceil(height / chh);
+    this.cx = width / 2; this.cy = height / 2;
+    this.focal = width * CAMERA_DISTANCE / VIEW_WIDTH;
+    this.bouquet = new Bouquet(0.97 * cw / this.focal * CAMERA_DISTANCE);
+    this.petals = new Petals();
+    this.fixed = this.bouquet.count;
+    const total = this.fixed + this.petals.color.length / 3;
+    this.colorAll = new Float32Array(total * 3);
+    this.colorAll.set(this.bouquet.color.subarray(0, this.fixed * 3));
+    this.colorAll.set(this.petals.color, this.fixed * 3);
+    this.materialAll = new Uint8Array(total).fill(PETAL_M);
+    this.materialAll.set(this.bouquet.material.subarray(0, this.fixed));
+    const cap = this.fixed + this.petals.P * PETAL_COUNT;
+    this.out = { count: 0, ids: new Int32Array(this.fixed), pos: new Float32Array(this.fixed * 3), opened: new Float32Array(this.fixed), fresh: new Float32Array(this.fixed) };
+    this.vpos = new Float32Array(cap * 3); this.cellA = new Int32Array(cap); this.depthA = new Float32Array(cap);
+    const cells = this.rows * this.cols;
+    this.near = new Float32Array(cells);
+    this.sumR = new Float32Array(cells); this.sumG = new Float32Array(cells); this.sumB = new Float32Array(cells);
+    this.cnt = new Int32Array(cells); this.matG = new Uint8Array(cells);
+    this.colG = new Float32Array(cells * 3);
+    this.fillB = new Float32Array(cells); this.closeB = new Float32Array(cells); this.tmpB = new Float32Array(cells); this.aroundB = new Float32Array(cells);
+    this.contactB = new Float32Array(cells);
+    this.sh = new Float64Array(3);
+    this.allIds = Int32Array.from({ length: this.fixed }, (_, i) => i);
+  }
+
+  async init(progress) {
+    const turns = Array.from({ length: VISIBILITY_VIEWS }, (_, i) => [1.0, TAU * i / VISIBILITY_VIEWS]);
+    this.visible = await this.findVisible(turns, 0.12, progress, 0, VISIBILITY_VIEWS + INTRO_VIEWS);
+    const moments = Array.from({ length: INTRO_VIEWS }, (_, i) => {
+      const t = 0.04 + (1.0 - 0.04) * i / (INTRO_VIEWS - 1);
+      return [t, TAU * (t - 1.0) * INTRO_SECONDS / LOOP_SECONDS];
+    });
+    this.forming = await this.findVisible(moments, 0.22, progress, VISIBILITY_VIEWS, VISIBILITY_VIEWS + INTRO_VIEWS);
+  }
+
+  async findVisible(moments, slack, progress, done0, doneTotal) {
+    const seen = new Uint8Array(this.fixed), out = this.out, near = this.near;
+    for (let v = 0; v < moments.length; v++) {
+      const [t, phase] = moments[v];
+      this.bouquet.positions(t, phase, this.allIds, out);
+      const M = this.viewMatrix(phase), m = out.count;
+      this.projectSolid(out, M, m);
+      near.fill(Infinity);
+      const { cellA, depthA } = this;
+      for (let p = 0; p < m; p++) { const c = cellA[p]; if (c >= 0 && depthA[p] < near[c]) near[c] = depthA[p]; }
+      for (let p = 0; p < m; p++) { const c = cellA[p]; if (c >= 0 && depthA[p] <= near[c] + slack) seen[out.ids[p]] = 1; }
+      await progress((done0 + v + 1) / doneTotal);
+    }
+    const list = [];
+    for (let i = 0; i < this.fixed; i++) if (seen[i]) list.push(i);
+    return Int32Array.from(list);
+  }
+
+  viewMatrix(phase) {
+    const yaw = TURN_ANGLE * Math.PI / 180 * Math.sin(phase), tilt = CAMERA_TILT * Math.PI / 180;
+    const cy = Math.cos(yaw), sy = Math.sin(yaw), cx = Math.cos(tilt), sx = Math.sin(tilt);
+    return [cy, 0, sy, sx * sy, cx, -sx * cy, -cx * sy, sx, cx * cy];
+  }
+
+  projectSolid(out, M, m) {
+    const { vpos, cellA, depthA, cx, cy, focal, cw, chh, cols, rows } = this;
+    const pos = out.pos;
+    for (let p = 0; p < m; p++) {
+      const x = pos[p * 3], y = pos[p * 3 + 1], z = pos[p * 3 + 2];
+      const X = M[0] * x + M[1] * y + M[2] * z, Y = M[3] * x + M[4] * y + M[5] * z, Z = M[6] * x + M[7] * y + M[8] * z;
+      vpos[p * 3] = X; vpos[p * 3 + 1] = Y; vpos[p * 3 + 2] = Z;
+      const depth = CAMERA_DISTANCE - Z, sc = focal / depth;
+      const col = Math.floor((cx + sc * X) / cw), row = Math.floor((cy - sc * (Y - CENTER_HEIGHT)) / chh);
+      depthA[p] = depth;
+      cellA[p] = (col >= 0 && col < cols && row >= 0 && row < rows) ? row * cols + col : -1;
+    }
+  }
+
+  shade(id, px, py, pz, nx, ny, nz, sinPhase) {
+    const K = KEY_LIGHT;
+    let l = Math.max(Math.sqrt(nx * nx + ny * ny + nz * nz), 1e-9);
+    nx /= l; ny /= l; nz /= l;
+    const vx0 = -px, vy0 = -py, vz0 = CAMERA_DISTANCE - pz;
+    l = Math.max(Math.sqrt(vx0 * vx0 + vy0 * vy0 + vz0 * vz0), 1e-9);
+    const vx = vx0 / l, vy = vy0 / l, vz = vz0 / l;
+    if (nx * vx + ny * vy + nz * vz < 0) { nx = -nx; ny = -ny; nz = -nz; }
+    const nk = nx * K[0] + ny * K[1] + nz * K[2];
+    const diffuse = Math.max((nk + 0.30) / 1.30, 0.0);
+    let hx = K[0] + vx, hy = K[1] + vy, hz = K[2] + vz;
+    l = Math.max(Math.sqrt(hx * hx + hy * hy + hz * hz), 1e-9);
+    const mirror = Math.max((nx * hx + ny * hy + nz * hz) / l, 0.0);
+    const mat = this.materialAll[id];
+    const shine = SHINE[mat], ambient = AMBIENT[mat];
+    const across = px * 0.80 + py * 0.60 - pz * 0.25 + SUN_DRIFT * sinPhase;
+    const sun = smoothstep(-0.35, 0.35, Math.sin(across * 1.55 + 0.9) + 0.45);
+    const through = (mat === TULIP_M || mat === PETAL_M || mat === LEAF_M) ? Math.max(-nk, 0.0) : 0;
+    const light = (ambient + (1.12 - ambient) * diffuse + TRANSLUCENCY * through) * (1.0 - SUN_SHADOW * (1.0 - sun));
+    const m2 = mirror * mirror, m4 = m2 * m2, m8 = m4 * m4, m16 = m8 * m8;
+    const spec = 255.0 * shine * sun * m16 * m4;
+    const col = this.colorAll, o = id * 3, sh = this.sh;
+    sh[0] = col[o] * light * (SHADE_COLOR[0] + (SUN_COLOR[0] - SHADE_COLOR[0]) * sun) / 255.0 + spec;
+    sh[1] = col[o + 1] * light * (SHADE_COLOR[1] + (SUN_COLOR[1] - SHADE_COLOR[1]) * sun) / 255.0 + spec;
+    sh[2] = col[o + 2] * light * (SHADE_COLOR[2] + (SUN_COLOR[2] - SHADE_COLOR[2]) * sun) / 255.0 + spec;
+  }
+
+  render(phase, t) {
+    const b = this.bouquet, out = this.out, M = this.viewMatrix(phase);
+    const ids = t >= 1 ? this.visible : this.forming;
+    const bloom = b.positions(t, phase, ids, out);
+    const lp = this.petals.points(t, phase);
+    const solid = out.count, nLoose = lp.count, all = solid + nLoose;
+    const { vpos, cellA, depthA, near, cols, rows, cx, cy, focal, cw, chh } = this;
+    this.projectSolid(out, M, solid);
+    for (let q = 0; q < nLoose; q++) {
+      const p = solid + q, x = lp.pos[q * 3], y = lp.pos[q * 3 + 1], z = lp.pos[q * 3 + 2];
+      vpos[p * 3] = x; vpos[p * 3 + 1] = y; vpos[p * 3 + 2] = z;
+      const depth = CAMERA_DISTANCE - z, sc = focal / depth;
+      const col = Math.floor((cx + sc * x) / cw), row = Math.floor((cy - sc * (y - CENTER_HEIGHT)) / chh);
+      depthA[p] = depth;
+      cellA[p] = (col >= 0 && col < cols && row >= 0 && row < rows) ? row * cols + col : -1;
+    }
+    near.fill(Infinity);
+    for (let p = 0; p < all; p++) { const c = cellA[p]; if (c >= 0 && depthA[p] < near[c]) near[c] = depthA[p]; }
+
+    const { sumR, sumG, sumB, cnt, matG, sh } = this;
+    sumR.fill(0); sumG.fill(0); sumB.fill(0); cnt.fill(0); matG.fill(0);
+    const sinPhase = Math.sin(phase), looseGlow = 0.14 * (1.0 - smoothstep(0.6, 1.0, t));
+    const bn = b.nrm, bno = b.nrmOpen;
+    for (let p = 0; p < all; p++) {
+      const c = cellA[p];
+      if (c < 0) continue;
+      const d = depthA[p];
+      if (d > near[c] + 0.045) continue;
+      let id, nx, ny, nz, fr;
+      if (p < solid) {
+        id = out.ids[p]; const o = out.opened[p], o3 = id * 3;
+        const ax = bn[o3] + (bno[o3] - bn[o3]) * o, ay = bn[o3 + 1] + (bno[o3 + 1] - bn[o3 + 1]) * o, az = bn[o3 + 2] + (bno[o3 + 2] - bn[o3 + 2]) * o;
+        nx = M[0] * ax + M[1] * ay + M[2] * az; ny = M[3] * ax + M[4] * ay + M[5] * az; nz = M[6] * ax + M[7] * ay + M[8] * az;
+        fr = out.fresh[p];
+      } else {
+        const q = p - solid;
+        id = this.fixed + lp.ids[q];
+        nx = lp.nrm[q * 3]; ny = lp.nrm[q * 3 + 1]; nz = lp.nrm[q * 3 + 2];
+        fr = looseGlow;
+      }
+      this.shade(id, vpos[p * 3], vpos[p * 3 + 1], vpos[p * 3 + 2], nx, ny, nz, sinPhase);
+      sumR[c] += sh[0] + GLOW_COLOR[0] * fr; sumG[c] += sh[1] + GLOW_COLOR[1] * fr; sumB[c] += sh[2] + GLOW_COLOR[2] * fr;
+      cnt[c]++;
+      if (d === near[c]) matG[c] = this.materialAll[id];
+    }
+
+    this.contact();
+    const col = this.colG, cells = rows * cols, contact = this.contactB;
+    const gain = BRIGHTNESS * (0.55 + 0.45 * smoothstep(0.0, 0.7, t));
+    for (let c = 0; c < cells; c++) {
+      const n = cnt[c] || 1, k = contact[c] * gain / n;
+      let r = sumR[c] * k, g = sumG[c] * k, bb = sumB[c] * k;
+      const s = 255.0 / Math.max(r, g, bb, 255.0);
+      col[c * 3] = clamp(r * s, 0, 255); col[c * 3 + 1] = clamp(g * s, 0, 255); col[c * 3 + 2] = clamp(bb * s, 0, 255);
+    }
+    return { color: col, material: matG, bloom };
+  }
+
+  contact() {
+    const { rows, cols, near, matG, fillB, closeB, tmpB, aroundB, contactB } = this;
+    const cells = rows * cols;
+    for (let c = 0; c < cells; c++) fillB[c] = (near[c] !== Infinity && matG[c] !== PETAL_M) ? near[c] : 99.0;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const i = r * cols + c;
+        const up = r > 0 ? fillB[i - cols] : 99.0, dn = r < rows - 1 ? fillB[i + cols] : 99.0;
+        const lf = c > 0 ? fillB[i - 1] : 99.0, rt = c < cols - 1 ? fillB[i + 1] : 99.0;
+        closeB[i] = Math.min(up, dn, lf, rt);
+      }
+    }
+    for (let c = 0; c < cells; c++) tmpB[c] = Math.min(fillB[c], CAMERA_DISTANCE + 3.0);
+    const radius = Math.max(2, Math.round(0.16 / VIEW_WIDTH * cols));
+    boxBlur(tmpB, aroundB, rows, cols, radius, 1);
+    const blurred = this.tmpC || (this.tmpC = new Float32Array(cells));
+    boxBlur(aroundB, blurred, rows, cols, Math.max(1, Math.round(radius * this.cw / this.chh)), 0);
+    for (let c = 0; c < cells; c++) {
+      if (matG[c] === PETAL_M) { contactB[c] = 1.0; continue; }
+      const soft = 1.0 - OCCLUSION * smoothstep(0.02, 0.85, tmpB[c] - blurred[c]);
+      contactB[c] = soft * (1.0 - OUTLINE * smoothstep(0.06, 0.35, fillB[c] - closeB[c]));
+    }
+  }
+}
+
+// ---------------------------------------------------------------- painter (ASCII cells + rays + dust + HUD)
+class Painter {
+  constructor(ctx, width, height) {
+    this.ctx = ctx; this.w = width; this.h = height;
+    const k = this.k = width / WIDTH;
+    const size = Math.max(8, Math.round(CHAR_SIZE * k));
+    this.fontBold = `bold ${size}px ${FONT}`;
+    const probe = document.createElement('canvas').getContext('2d');
+    probe.font = this.fontBold;
+    this.cw = Math.max(1, Math.round(probe.measureText('0').width));
+    this.chh = Math.max(1, Math.round(size * LINE_HEIGHT));
+    this.hudSize = Math.max(11, Math.round(HUD_SIZE * k));
+    this.dustSize = Math.max(8, Math.round(DUST_SIZE * k));
+    this.scene = new Scene(width, height, this.cw, this.chh);
+    this.gridW = this.scene.cols * this.cw; this.gridH = this.scene.rows * this.chh;
+    this.maskCanvas = document.createElement('canvas');
+    this.maskCanvas.width = this.gridW; this.maskCanvas.height = this.gridH;
+    this.maskCtx = this.maskCanvas.getContext('2d');
+    this.maskImg = this.maskCtx.createImageData(this.gridW, this.gridH);
+    this.mask32 = new Uint32Array(this.maskImg.data.buffer);
+    this._buildAtlas();
+    const rng = makeRng(SEED + 1);
+    const RW = 108, RH = 192;
+    this.RW = RW; this.RH = RH;
+    this.rayCanvas = document.createElement('canvas'); this.rayCanvas.width = RW; this.rayCanvas.height = RH;
+    this.rayCtx = this.rayCanvas.getContext('2d'); this.rayImg = this.rayCtx.createImageData(RW, RH);
+    this.grain = Float32Array.from({ length: RW * RH }, () => rng.random());
+    this.rAngle = new Float32Array(RW * RH); this.rFade = new Float32Array(RW * RH); this.rHalo = new Float32Array(RW * RH);
+    for (let j = 0; j < RH; j++) for (let i = 0; i < RW; i++) {
+      const x = i / (RW - 1), y = (j / (RH - 1)) * (HEIGHT / WIDTH), idx = j * RW + i;
+      this.rAngle[idx] = Math.atan2(y + 0.20, x + 0.25);
+      this.rFade[idx] = smoothstep(2.0, 0.25, Math.hypot(x + 0.25, y + 0.20));
+      this.rHalo[idx] = Math.exp(-((x - 0.5) ** 2 / 0.16 + (y - 0.72) ** 2 / 0.30));
+    }
+    this.dust = Array.from({ length: DUST_COUNT }, () => [rng.random(), rng.random(), rng.random(), rng.random()]);
+    this.dustSpeed = Array.from({ length: DUST_COUNT }, () => rng.int(1, 3));
+  }
+
+  _buildAtlas() {
+    const chars = [...new Set(TOKENS.flat().join(''))];
+    const cw = this.cw, chh = this.chh;
+    const cv = document.createElement('canvas'); cv.width = cw; cv.height = chh;
+    const cctx = cv.getContext('2d', { willReadFrequently: true });
+    this.atlas = chars.map((ch) => {
+      cctx.clearRect(0, 0, cw, chh);
+      cctx.font = this.fontBold; cctx.textBaseline = 'middle'; cctx.textAlign = 'left'; cctx.fillStyle = '#fff';
+      cctx.fillText(ch, 0, chh / 2 + 0.5);
+      const d = cctx.getImageData(0, 0, cw, chh).data, g = new Uint8Array(cw * chh);
+      for (let i = 0; i < g.length; i++) g[i] = Math.round(255 * (CELL_FILL + (1 - CELL_FILL) * d[i * 4 + 3] / 255));
+      return g;
+    });
+    this.tokenIdx = TOKENS.map(group => group.map(tok => Array.from(tok, ch => chars.indexOf(ch))));
+  }
+
+  draw(seconds) {
+    const phase = TAU * (seconds - INTRO_SECONDS) / LOOP_SECONDS;
+    const t = Math.min(INTRO_SECONDS > 0 ? seconds / INTRO_SECONDS : 1.0, 1.0);
+    const { color, material, bloom } = this.scene.render(phase, t);
+    const sc = this.scene, cols = sc.cols, rows = sc.rows, cw = this.cw, chh = this.chh, gw = this.gridW;
+    const m32 = this.mask32;
+    m32.fill(0);
+    let letters = 0;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const ci = r * cols + c, mat = material[ci];
+        if (!mat) continue;
+        const R = color[ci * 3], G = color[ci * 3 + 1], B = color[ci * 3 + 2];
+        const light = 0.30 * R + 0.59 * G + 0.11 * B;
+        if (light < 6) continue;
+        const idxs = this.tokenIdx[mat][(light > 52 ? 1 : 0) + (light > 118 ? 1 : 0)];
+        const glyph = this.atlas[idxs[(c + 5 * r) % idxs.length]];
+        letters++;
+        const Ri = Math.round(R), Gi = Math.round(G), Bi = Math.round(B);
+        const x0 = c * cw, y0 = r * chh;
+        for (let y = 0; y < chh; y++) {
+          let dst = (y0 + y) * gw + x0, src = y * cw;
+          for (let x = 0; x < cw; x++, dst++, src++) {
+            const g = glyph[src];
+            m32[dst] = 0xFF000000 | ((((g * Bi + 128) * 257) >>> 16) << 16) | ((((g * Gi + 128) * 257) >>> 16) << 8) | (((g * Ri + 128) * 257) >>> 16);
+          }
+        }
+      }
+    }
+    this.maskCtx.putImageData(this.maskImg, 0, 0);
+    const ctx = this.ctx;
+    ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+    this._drawRays(phase, t);
+    ctx.globalCompositeOperation = 'lighten';
+    ctx.drawImage(this.maskCanvas, 0, 0);
+    ctx.globalCompositeOperation = 'source-over';
+    this._drawDust(phase, t, material, cols, rows);
+    this._drawHud(bloom, letters);
+  }
+
+  _drawRays(phase, t) {
+    const n = this.RW * this.RH, d = this.rayImg.data;
+    const s1 = 0.9 * Math.sin(phase), s2 = 1.3 * Math.sin(phase + 1.0);
+    const k = RAY_LIGHT * smoothstep(0.15, 0.95, t);
+    for (let i = 0; i < n; i++) {
+      const a = this.rAngle[i];
+      const shafts = 0.5 + 0.28 * Math.sin(a * 23 + s1) + 0.22 * Math.sin(a * 41 - s2);
+      const bm = clamp(shafts, 0, 1);
+      const glow = k * (0.75 * bm * bm * this.rFade[i] + 0.55 * this.rHalo[i]);
+      const gr = this.grain[i], o = i * 4;
+      d[o] = Math.min(255, Math.max(glow * RAY_COLOR[0], BACKGROUND[0]) + gr);
+      d[o + 1] = Math.min(255, Math.max(glow * RAY_COLOR[1], BACKGROUND[1]) + gr);
+      d[o + 2] = Math.min(255, Math.max(glow * RAY_COLOR[2], BACKGROUND[2]) + gr);
+      d[o + 3] = 255;
+    }
+    this.rayCtx.putImageData(this.rayImg, 0, 0);
+    const ctx = this.ctx;
+    ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(this.rayCanvas, 0, 0, this.w, this.h);
+  }
+
+  _drawDust(phase, t, material, cols, rows) {
+    const ctx = this.ctx, turn = phase / TAU, glyphs = '.+*';
+    ctx.font = `${this.dustSize}px ${FONT}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillStyle = `rgb(${DUST_COLOR.join(',')})`;
+    for (let i = 0; i < DUST_COUNT; i++) {
+      const [x, y, offset, glow] = this.dust[i];
+      const at = mod(y - this.dustSpeed[i] * turn, 1.0);
+      const px = (x + 0.02 * Math.sin(phase + TAU * offset)) * this.w, py = at * this.h;
+      const row = Math.floor(py / this.chh), col = Math.floor(px / this.cw);
+      if (row < 0 || row >= rows || col < 0 || col >= cols || material[row * cols + col]) continue;
+      const shine = Math.pow(0.5 + 0.5 * Math.sin(3 * phase + TAU * glow), 2) * Math.sin(Math.PI * at);
+      ctx.globalAlpha = clamp(shine * smoothstep(0.3, 1.0, t), 0, 1);
+      ctx.fillText(glyphs[Math.floor(glow * 3)], Math.round(px), Math.round(py));
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  _drawHud(bloom, letters) {
+    const ctx = this.ctx, margin = Math.round(HUD_MARGIN * this.k), size = this.hudSize;
+    const line = Math.round(size * 1.15 * 1.25);
+    const pct = String(Math.round(bloom * 100)).padStart(3) + '%';
+    const lines = [[USERNAME, HUD_COLOR], [`tulips ${TULIPS.length}   bloom ${pct}`, HUD_DIM], [`letters ${letters.toLocaleString('en-US')}`, HUD_DIM]];
+    const top = this.h - margin - line * lines.length;
+    ctx.font = `${size}px ${FONT}`; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+    lines.forEach(([s, c], i) => { ctx.fillStyle = `rgb(${c.join(',')})`; ctx.fillText(s, margin, top + i * line); });
+  }
+}
+
+// ---------------------------------------------------------------- no sound until a song is provided
+class Silent {
+  constructor() { this.started = false; }
+  start() { this.started = true; }
+  restart() {} pause() {} toggleMute() {} stop() { this.started = false; }
+}
+
+// ---------------------------------------------------------------- your own song (song.mp3 next to this file, or drag & drop)
+const SONG_FILES = ['song.mp3', 'song.m4a', 'song.ogg', 'song.wav', 'song.flac'];
+class Song {
+  constructor(url) {
+    this.a = new Audio(url); this.a.loop = true; this.a.preload = 'auto';
+    this.started = false; this.muted = false; this.pendingUnmute = false;
+  }
+  start(seconds) {
+    this.started = true;
+    const play = () => this.a.play().catch(() => {
+      // autoplay with sound was blocked: play muted now, unmute on the first tap / key press
+      this.a.muted = true; this.pendingUnmute = !this.muted; this.a.play().catch(() => {});
+    });
+    const go = () => { try { if (seconds > 0 && this.a.duration) this.a.currentTime = seconds % this.a.duration; } catch (e) {} play(); };
+    if (this.a.readyState >= 1) go(); else this.a.addEventListener('loadedmetadata', go, { once: true });
+  }
+  unmute() { this.pendingUnmute = false; this.a.muted = this.muted; }
+  restart() { this.a.currentTime = 0; this.a.play().catch(() => {}); }
+  pause(on) { if (on) this.a.pause(); else if (this.started) this.a.play().catch(() => {}); }
+  toggleMute() { this.muted = !this.muted; this.a.muted = this.muted; }
+  stop() { this.a.pause(); this.started = false; }
+}
+function probeSong() {  // resolves with the first existing song.* file, or null
+  const tryOne = (name) => new Promise((res) => {
+    const a = new Audio(); const done = (ok) => { clearTimeout(t); a.onloadedmetadata = a.onerror = null; res(ok ? name : null); };
+    const t = setTimeout(() => done(false), 2500);
+    a.onloadedmetadata = () => done(true); a.onerror = () => done(false);
+    a.preload = 'metadata'; a.src = name;
+  });
+  return SONG_FILES.reduce((p, n) => p.then((found) => found || tryOne(n)), Promise.resolve(null));
+}
+
+// ---------------------------------------------------------------- main
+(async function main() {
+  const canvas = document.getElementById('view'), status = document.getElementById('status');
+  addEventListener('unhandledrejection', (e) => { status.textContent = 'error: ' + (e.reason && e.reason.message || e.reason); console.error(e.reason); });
+  const W = 2 * Math.round(WIDTH * VIDEO_SCALE / 2), H = 2 * Math.round(HEIGHT * VIDEO_SCALE / 2);
+  canvas.width = W; canvas.height = H;
+  const ctx = canvas.getContext('2d', { alpha: false });
+  ctx.fillStyle = '#050505'; ctx.fillRect(0, 0, W, H);
+  const fit = () => {
+    const f = Math.min(innerWidth / W, innerHeight / H);
+    canvas.style.width = Math.floor(W * f) + 'px'; canvas.style.height = Math.floor(H * f) + 'px';
+  };
+  addEventListener('resize', fit); fit();
+  const tick = () => new Promise(r => setTimeout(r, 0));
+
+  status.textContent = 'tulip() growing...';
+  await tick(); await tick();
+  const painter = new Painter(ctx, W, H);
+  await painter.scene.init(async (f) => { status.textContent = `tulip() growing... ${Math.round(f * 100)}%`; await tick(); });
+  status.remove();
+
+  // optional ?at=SECONDS freezes the animation on that moment (handy for stills)
+  const at = parseFloat(new URLSearchParams(location.search).get('at'));
+  let seconds = isFinite(at) ? at : 0, paused = isFinite(at), last = performance.now();
+  let music = new Silent();
+  const hint = document.getElementById('hint');
+  const HINT = 'drop an audio file here to add a song &middot; space pause &middot; r restart &middot; m mute';
+  hint.innerHTML = HINT;
+  const useSong = (url, label) => {
+    music.stop(); music = new Song(url);
+    music.start(seconds); if (paused) music.pause(true);
+    hint.innerHTML = 'song: ' + label.replace(/[<>&]/g, '');
+    hint.style.opacity = 1;
+    setTimeout(() => {  // if the browser blocked sound, ask for one tap
+      if (music.pendingUnmute) hint.innerHTML = 'tap or press any key for sound';
+      else hint.style.opacity = 0;
+    }, 900);
+  };
+  probeSong().then((name) => { if (name) useSong(name, name); });
+  addEventListener('dragover', (e) => e.preventDefault());
+  addEventListener('drop', (e) => {
+    e.preventDefault();
+    const f = e.dataTransfer.files[0];
+    if (f && (f.type.startsWith('audio/') || /\.(mp3|m4a|ogg|wav|flac|aac)$/i.test(f.name))) useSong(URL.createObjectURL(f), f.name);
+  });
+  const wake = () => {  // first tap/key: unmute a blocked autoplay (and eat the gesture)
+    if (music.pendingUnmute) { music.unmute(); hint.style.opacity = 0; return true; }
+    return false;
+  };
+  const setPaused = (p) => { paused = p; music.pause(p); };
+  addEventListener('keydown', (e) => {
+    if (wake()) { if (e.code === 'Space') e.preventDefault(); return; }
+    if (e.code === 'Space') { setPaused(!paused); e.preventDefault(); }
+    else if (e.key === 'r' || e.key === 'R') { seconds = 0; music.restart(); if (paused) music.pause(true); }
+    else if (e.key === 'm' || e.key === 'M') music.toggleMute();
+  });
+  canvas.addEventListener('pointerdown', () => { if (!wake()) setPaused(!paused); });
+  hint.style.opacity = 1;
+  painter.draw(seconds);
+  const step = (now) => {
+    requestAnimationFrame(step);
+    const el = now - last;
+    if (el < 1000 / FPS - 3) return;
+    last = now;
+    if (paused) return;
+    seconds += Math.min(el / 1000, 0.1);
+    painter.draw(seconds);
+  };
+  requestAnimationFrame(step);
+})();
+</script>
+</body>
+</html>
